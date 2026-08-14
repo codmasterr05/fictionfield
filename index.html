@@ -1,0 +1,763 @@
+<!doctype html>
+<html lang="ko" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FictionField</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: { sans: ['Inter','Pretendard','system-ui','sans-serif'] }
+        }
+      }
+    }
+  </script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin:0; min-height:100%; }
+    body { font-family: Inter, Pretendard, system-ui, sans-serif; }
+    button, input, textarea, select { font: inherit; }
+    input, textarea, select { outline: none; }
+    select { color:#18181b; background:#fff; }
+    select option { color:#18181b; background:#fff; }
+    .dark select { color:#f4f4f5; background:#18181b; }
+    .dark select option { color:#f4f4f5; background:#18181b; }
+    .fade { animation: fade .18s ease-out; }
+    @keyframes fade { from { opacity:0; transform:translateY(4px) } to { opacity:1; transform:none } }
+    .plot-node { touch-action:none; user-select:none; }
+    .scrollbar::-webkit-scrollbar { width:8px; height:8px; }
+    .scrollbar::-webkit-scrollbar-thumb { background:#52525b; border-radius:999px; }
+  /* No freeboard connections */
+.connection-ui,
+.connect-mode,
+.edge-controls,
+[data-action="connect"],
+[data-action="add-edge"],
+[data-action="edge"],
+button[title*="연결"],
+button[aria-label*="연결"] { display:none !important; }
+/* No freeboard connections */
+</style>
+</head>
+<body class="bg-zinc-100 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
+<div id="app"></div>
+<div id="modal-root"></div>
+<div id="toast-root"></div>
+
+<script>
+/* ============================================================
+   FictionField - single-file frontend
+   Google Apps Script URL만 바꾸면 됩니다.
+   ============================================================ */
+const CONFIG = {
+  GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbyR7VG5ejOPnwZP7MHkRObIB4sVdqdyb90vSPAmEVqSsYyi-MisWYkffEAPkJ0fIdRb/exec"
+};
+
+const SESSION_KEY = "fictionfield_session";
+const THEME_KEY = "fictionfield_theme";
+
+const state = {
+  user: null,
+  projects: [],
+  activeProjectId: null,
+  page: "dashboard",
+  selectedCharacterId: null,
+  selectedWikiId: null,
+  connectionMode: false,
+  connectionStart: null,
+  wikiQuery: ""
+};
+
+let pendingImage = null;
+let dragState = null;
+const LOCAL_DATA_PREFIX = "fictionfield_local_v2_";
+let cloudDirty = false;
+let dragRaf = 0;
+
+function localKey(){
+  return LOCAL_DATA_PREFIX + (state.user?.id || "guest");
+}
+
+function markDirty(){
+  cloudDirty = true;
+  try {
+    localStorage.setItem(localKey(), JSON.stringify({
+      userId: state.user?.id || null,
+      projects: state.projects || [],
+      savedAt: Date.now()
+    }));
+  } catch(e) {
+    console.warn("localStorage 저장 실패", e);
+  }
+}
+
+function restoreLocalData(){
+  if(!state.user) return false;
+  try{
+    const raw=localStorage.getItem(localKey());
+    if(!raw) return false;
+    const cached=JSON.parse(raw);
+    if(cached.userId!==state.user.id || !Array.isArray(cached.projects)) return false;
+    state.projects=cached.projects.map(normalizeProject);
+    if(!state.projects.some(p=>p.id===state.activeProjectId)){
+      state.activeProjectId=state.projects[0]?.id||null;
+    }
+    cloudDirty=true;
+    return true;
+  }catch(e){ return false; }
+}
+
+async function saveToCloudNow(showMessage=true){
+  if(!state.user) return false;
+  try{
+    const result=await api("saveData",{
+      userId:state.user.id,
+      projects:state.projects || []
+    });
+    if(!result.success) throw new Error(result.message || "저장 실패");
+    cloudDirty=false;
+    localStorage.setItem(localKey(),JSON.stringify({
+      userId:state.user.id,
+      projects:state.projects || [],
+      savedAt:Date.now()
+    }));
+    if(showMessage) toast("Google Sheets에 저장되었습니다.");
+    return true;
+  }catch(e){
+    if(showMessage) alert("Google Sheets 저장 실패: "+e.message);
+    return false;
+  }
+}
+
+function saveOnExit(){
+  if(!cloudDirty || !state.user || !CONFIG.GOOGLE_APPS_SCRIPT_URL) return;
+  try{
+    const body=JSON.stringify({
+      action:"saveData",
+      userId:state.user.id,
+      projects:state.projects || []
+    });
+    fetch(CONFIG.GOOGLE_APPS_SCRIPT_URL,{
+      method:"POST",
+      headers:{"Content-Type":"text/plain;charset=utf-8"},
+      body,
+      keepalive:true
+    }).catch(()=>{});
+  }catch(e){}
+}
+window.addEventListener("pagehide",saveOnExit);
+
+
+const PRESETS = {
+  "로판": [
+    ["지위","예: 공작가 영애"],
+    ["마력","예: 불꽃 계열 7단계"],
+    ["가문","예: 에버딘 공작가"],
+    ["약점","예: 물에 닿으면 마력이 폭주"]
+  ],
+  "현대": [
+    ["직업","예: 기자"],
+    ["MBTI","예: INTJ"],
+    ["취미","예: 필름 카메라"],
+    ["특기","예: 기억력이 매우 좋음"]
+  ],
+  "판타지": [
+    ["종족","예: 인간"],
+    ["직업/클래스","예: 마검사"],
+    ["능력","예: 시간 정지"],
+    ["소속","예: 북부 기사단"]
+  ],
+  "웹툰": [
+    ["역할","예: 주인공"],
+    ["외형 키워드","예: 은발 / 적안"],
+    ["말버릇","예: '흥, 됐어.'"],
+    ["관계","예: 주인공의 라이벌"]
+  ]
+};
+
+function uid() {
+  return crypto.randomUUID ? crypto.randomUUID() :
+    Date.now().toString(36) + Math.random().toString(36).slice(2);
+}
+function now() { return new Date().toISOString(); }
+function esc(v="") {
+  return String(v).replace(/[&<>"']/g, c => ({
+    "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"
+  }[c]));
+}
+function shortDate(v) {
+  if (!v) return "-";
+  return new Date(v).toLocaleString("ko-KR",{year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+}
+function toast(message) {
+  const root = document.getElementById("toast-root");
+  root.innerHTML = `<div class="fixed right-4 bottom-4 z-[100] rounded-xl bg-zinc-900 px-4 py-3 text-sm text-white shadow-2xl dark:bg-white dark:text-zinc-900">${esc(message)}</div>`;
+  setTimeout(()=>root.innerHTML="",2500);
+}
+function activeProject() {
+  return state.projects.find(p => p.id === state.activeProjectId) || null;
+}
+function normalizeProject(p) {
+  return {
+    id:p.id || uid(),
+    title:p.title || "제목 없는 작품",
+    genre:p.genre || "기타",
+    description:p.description || "",
+    updatedAt:p.updatedAt || now(),
+    templateFields:Array.isArray(p.templateFields) ? p.templateFields : [],
+    characters:Array.isArray(p.characters) ? p.characters : [],
+    wiki:Array.isArray(p.wiki) ? p.wiki : [],
+    episodes:Array.isArray(p.episodes) ? p.episodes : []
+  };
+}
+function newProject(title="새 작품", genre="판타지") {
+  const fields = (PRESETS[genre] || []).map(([name,placeholder])=>({id:uid(),name,placeholder}));
+  return normalizeProject({
+    id:uid(), title, genre, description:"",
+    updatedAt:now(), templateFields:fields,
+    characters:[], wiki:[], episodes:[]
+  });
+}
+function sessionUser() {
+  try { return JSON.parse(sessionStorage.getItem(SESSION_KEY)); } catch { return null; }
+}
+function setSession(user) { sessionStorage.setItem(SESSION_KEY, JSON.stringify(user)); }
+function clearSession() { sessionStorage.removeItem(SESSION_KEY); }
+
+async function hashPassword(password) {
+  const data = new TextEncoder().encode(String(password));
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2,"0")).join("");
+}
+
+async function api(action, payload={}) {
+  if (!CONFIG.GOOGLE_APPS_SCRIPT_URL || CONFIG.GOOGLE_APPS_SCRIPT_URL.includes("여기에_")) {
+    throw new Error("Google Apps Script URL을 index.html의 CONFIG에 입력하세요.");
+  }
+  const r = await fetch(CONFIG.GOOGLE_APPS_SCRIPT_URL, {
+    method:"POST",
+    headers:{"Content-Type":"text/plain;charset=utf-8"},
+    body:JSON.stringify({action,...payload})
+  });
+  const text = await r.text();
+  try { return JSON.parse(text); }
+  catch { throw new Error(text || "서버 응답 오류"); }
+}
+
+async function login(e) {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try {
+    const result = await api("login", {
+      username:String(f.get("username")).trim(),
+      passwordHash:await hashPassword(String(f.get("password")))
+    });
+    if (!result.success) return alert(result.message);
+    setSession(result.user);
+    state.user=result.user;
+    await loadCloudData();
+    render();
+  } catch(err) { alert(err.message); }
+}
+
+async function signup(e) {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const username=String(f.get("username") || "").trim();
+  const password=String(f.get("password") || "");
+  const confirm=String(f.get("confirm") || "");
+  if (!username) return alert("아이디를 입력하세요.");
+  if (password!==confirm) return alert("비밀번호가 일치하지 않습니다.");
+  if (password.length<6) return alert("비밀번호는 6자 이상이어야 합니다.");
+  try {
+    const passwordHash=await hashPassword(password);
+    const result=await api("signup",{username,passwordHash});
+    if (!result.success) return alert(result.message || "회원가입에 실패했습니다.");
+    state.user=result.user;
+    setSession(result.user);
+    state.projects=[]; state.activeProjectId=null; state.page="dashboard";
+    await loadCloudData();
+    render();
+    toast("회원가입 및 로그인이 완료되었습니다.");
+  } catch(err) { alert("회원가입 오류: " + err.message); }
+}
+
+function showLogin() {
+  document.getElementById("auth-content").innerHTML = loginForm();
+}
+function showSignup() {
+  document.getElementById("auth-content").innerHTML = signupForm();
+}
+function loginForm() {
+  return `<form onsubmit="login(event)">
+    <h2 class="text-xl font-black">로그인</h2>
+    <label class="mt-6 block text-xs text-zinc-500">아이디</label>
+    <input name="username" autocomplete="username" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
+    <label class="mt-4 block text-xs text-zinc-500">비밀번호</label>
+    <input name="password" type="password" autocomplete="current-password" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
+    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">로그인</button>
+    <button type="button" onclick="showSignup()" class="mt-3 w-full py-2 text-sm text-zinc-500">계정이 없나요? 회원가입</button>
+  </form>`;
+}
+function signupForm() {
+  return `<form onsubmit="signup(event)">
+    <h2 class="text-xl font-black">회원가입</h2>
+    <label class="mt-6 block text-xs text-zinc-500">아이디</label>
+    <input name="username" minlength="4" required autocomplete="username" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
+    <label class="mt-4 block text-xs text-zinc-500">비밀번호</label>
+    <input name="password" type="password" minlength="6" required autocomplete="new-password" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
+    <label class="mt-4 block text-xs text-zinc-500">비밀번호 확인</label>
+    <input name="confirm" type="password" minlength="6" required autocomplete="new-password" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
+    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">회원가입</button>
+    <button type="button" onclick="showLogin()" class="mt-3 w-full py-2 text-sm text-zinc-500">로그인으로 돌아가기</button>
+  </form>`;
+}
+
+async function loadCloudData() {
+  const result=await api("loadData",{userId:state.user.id});
+  if (!result.success) throw new Error(result.message);
+  state.projects=(result.projects||[]).map(normalizeProject);
+  if (!state.projects.some(p=>p.id===state.activeProjectId)) state.activeProjectId=state.projects[0]?.id||null;
+}
+
+async function saveProject(project) {
+  if (!project) return;
+  project.updatedAt=now();
+  markDirty();
+}
+async function saveProjectAndRender(project=activeProject()) {
+  await saveProject(project); render();
+}
+async function logout() {
+  clearSession(); state.user=null; state.projects=[]; state.activeProjectId=null; render();
+}
+function toggleTheme() {
+  const dark=!document.documentElement.classList.contains("dark");
+  document.documentElement.classList.toggle("dark",dark);
+  localStorage.setItem(THEME_KEY,dark?"dark":"light");
+}
+function applyTheme() {
+  const t=localStorage.getItem(THEME_KEY);
+  const dark=t ? t==="dark" : true;
+  document.documentElement.classList.toggle("dark",dark);
+}
+
+function renderAuth() {
+  return `<div class="min-h-screen flex items-center justify-center bg-zinc-100 p-5 dark:bg-zinc-950">
+    <div class="w-full max-w-md">
+      <div class="mb-8 text-center">
+        <div class="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-zinc-900 text-2xl font-black text-white dark:bg-white dark:text-zinc-900">F</div>
+        <h1 class="mt-5 text-3xl font-black">FictionField</h1>
+        <p class="mt-2 text-sm text-zinc-500">창작자의 개인 작업실</p>
+      </div>
+      <div class="rounded-3xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+        <div id="auth-content">${loginForm()}</div>
+      </div>
+    </div>
+  </div>`;
+}
+
+function sidebar() {
+  const nav=[
+    ["dashboard","대시보드","⌂"],["characters","캐릭터 설정","♙"],["wiki","세계관 위키","▤"],["plot","플롯 프리보드","✦"]
+  ];
+  return `<aside class="hidden md:flex fixed inset-y-0 left-0 z-30 w-64 flex-col border-r border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+    <div class="flex h-16 items-center gap-3 border-b border-zinc-200 px-5 dark:border-zinc-800">
+      <div class="flex h-9 w-9 items-center justify-center rounded-xl bg-zinc-900 font-black text-white dark:bg-white dark:text-zinc-900">F</div>
+      <div><div class="font-black">FictionField</div><div class="text-[10px] text-zinc-500">CREATIVE WORKSPACE</div></div>
+    </div>
+    <div class="flex-1 overflow-y-auto p-3 scrollbar">
+      <div class="mb-3 px-3 pt-2 text-[10px] font-bold tracking-widest text-zinc-400">WORKSPACE</div>
+      ${nav.map(([id,label,icon])=>`<button onclick="navigate('${id}')" class="mb-1 flex w-full items-center gap-3 rounded-xl px-3 py-3 text-sm font-semibold ${state.page===id?"bg-zinc-900 text-white dark:bg-white dark:text-zinc-900":"text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}"><span>${icon}</span>${label}</button>`).join("")}
+      ${projectList()}
+    </div>
+    <div class="border-t border-zinc-200 p-3 dark:border-zinc-800">
+      <button onclick="saveToCloudNow()" class="mb-3 w-full rounded-xl bg-zinc-900 px-3 py-2.5 text-xs font-black text-white dark:bg-white dark:text-zinc-900">☁ Google Sheets 저장</button>
+      <div class="mb-2 flex items-center justify-between px-2"><span class="truncate text-xs font-semibold">${esc(state.user?.username||"")}</span><button onclick="toggleTheme()" class="rounded-lg px-2 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800">☼/☾</button></div>
+      <button onclick="logout()" class="w-full rounded-xl px-3 py-2 text-left text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800">로그아웃</button>
+    </div>
+  </aside>`;
+}
+function mobileNav() {
+  return `<div class="sticky top-0 z-20 flex items-center gap-2 overflow-x-auto border-b border-zinc-200 bg-white/95 p-2 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95 md:hidden">
+    ${[["dashboard","대시보드"],["characters","캐릭터"],["wiki","위키"],["plot","프리보드"]].map(([a,b])=>`<button onclick="navigate('${a}')" class="whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold ${state.page===a?"bg-zinc-900 text-white dark:bg-white dark:text-zinc-900":"text-zinc-500"}">${b}</button>`).join("")}
+    <button onclick="saveToCloudNow()" class="rounded-lg bg-zinc-900 px-3 py-2 text-xs font-bold text-white dark:bg-white dark:text-zinc-900">저장</button><button onclick="toggleTheme()" class="rounded-lg px-3 py-2 text-xs">☼/☾</button>
+  </div>`;
+}
+function projectList() {
+  return `<div class="mt-5 px-2">
+    <div class="mb-2 flex items-center justify-between"><span class="text-[10px] font-bold tracking-widest text-zinc-400">PROJECTS</span><button onclick="createProject()" class="text-lg text-zinc-400">+</button></div>
+    ${state.projects.length ? state.projects.map(p=>`<button onclick="selectProject('${p.id}')" class="mb-1 block w-full rounded-xl px-3 py-2 text-left ${p.id===state.activeProjectId?"bg-zinc-100 dark:bg-zinc-800":"hover:bg-zinc-100 dark:hover:bg-zinc-800"}"><div class="truncate text-xs font-bold">${esc(p.title)}</div><div class="mt-0.5 text-[10px] text-zinc-400">${esc(p.genre)}</div></button>`).join("") : `<div class="px-3 py-2 text-xs text-zinc-500">작품이 없습니다.</div>`}
+  </div>`;
+}
+
+function appShell(content) {
+  return `<div class="min-h-screen">${sidebar()}<div class="md:pl-64">${mobileNav()}<main class="mx-auto max-w-7xl p-4 sm:p-6 lg:p-8">${content}</main></div></div>`;
+}
+
+function render() {
+  applyTheme();
+  const app=document.getElementById("app");
+  if (!state.user) { app.innerHTML=renderAuth(); return; }
+  if (!activeProject() && state.page!=="dashboard") state.page="dashboard";
+  let content;
+  if (state.page==="dashboard") content=renderDashboard();
+  else if (state.page==="characters") content=renderCharacters();
+  else if (state.page==="wiki") content=renderWiki();
+  else content=renderPlot();
+  app.innerHTML=appShell(content);
+  if (state.page==="plot") setTimeout(drawConnections,0);
+}
+
+function navigate(page) { state.page=page; render(); }
+function selectProject(id) { state.activeProjectId=id; state.page="dashboard"; render(); }
+
+function renderDashboard() {
+  return `<div class="fade">
+    <div class="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
+      <div><div class="text-xs font-bold tracking-[.2em] text-amber-500">FICTIONFIELD</div><h1 class="mt-2 text-3xl font-black">작품 대시보드</h1><p class="mt-2 text-sm text-zinc-500">아이디어부터 캐릭터와 세계관까지 한곳에서 관리하세요.</p></div>
+      <button onclick="createProject()" class="rounded-xl bg-zinc-900 px-4 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">+ 새 작품</button>
+    </div>
+    ${state.projects.length ? `<div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">${state.projects.map(projectCard).join("")}</div>` :
+    `<div class="mt-8 rounded-3xl border border-dashed border-zinc-300 p-12 text-center dark:border-zinc-700"><div class="text-4xl">✦</div><h2 class="mt-4 font-bold">첫 작품을 만들어보세요.</h2><button onclick="createProject()" class="mt-5 rounded-xl bg-zinc-900 px-5 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">작품 만들기</button></div>`}
+  </div>`;
+}
+function projectCard(p) {
+  return `<div onclick="selectProject('${p.id}')" class="group cursor-pointer rounded-3xl border border-zinc-200 bg-white p-5 shadow-sm transition hover:-translate-y-1 hover:shadow-lg dark:border-zinc-800 dark:bg-zinc-900">
+    <div class="flex items-start justify-between"><span class="rounded-lg bg-zinc-100 px-2 py-1 text-[10px] font-bold dark:bg-zinc-800">${esc(p.genre)}</span><button onclick="event.stopPropagation();editProject('${p.id}')" class="text-zinc-400">•••</button></div>
+    <h2 class="mt-5 truncate text-xl font-black">${esc(p.title)}</h2>
+    <p class="mt-2 line-clamp-2 min-h-10 text-xs leading-5 text-zinc-500">${esc(p.description||"작품 설명을 입력해보세요.")}</p>
+    <div class="mt-6 grid grid-cols-3 gap-2 text-center text-xs"><div class="rounded-xl bg-zinc-50 p-3 dark:bg-zinc-800"><b>${p.characters.length}</b><div class="mt-1 text-zinc-500">캐릭터</div></div><div class="rounded-xl bg-zinc-50 p-3 dark:bg-zinc-800"><b>${p.wiki.length}</b><div class="mt-1 text-zinc-500">위키</div></div><div class="rounded-xl bg-zinc-50 p-3 dark:bg-zinc-800"><b>${p.episodes.length}</b><div class="mt-1 text-zinc-500">아이디어</div></div></div>
+    <div class="mt-4 text-[10px] text-zinc-400">최근 수정 ${shortDate(p.updatedAt)}</div>
+  </div>`;
+}
+function createProject() {
+  openModal("새 작품",`<form onsubmit="saveNewProject(event)">
+    <label class="text-xs text-zinc-500">작품 제목</label><input name="title" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700">
+    <label class="mt-4 block text-xs text-zinc-500">장르 / 프리셋</label><select name="genre" class="mt-2 w-full rounded-xl border border-zinc-300 px-4 py-3 dark:border-zinc-700">${Object.keys(PRESETS).map(x=>`<option>${x}</option>`).join("")}<option>기타</option></select>
+    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">생성</button>
+  </form>`);
+}
+async function saveNewProject(e) {
+  e.preventDefault(); const f=new FormData(e.target);
+  const p=newProject(String(f.get("title")).trim(),String(f.get("genre")));
+  state.projects.unshift(p); state.activeProjectId=p.id; closeModal(); await saveProject(p); render();
+}
+function editProject(id) {
+  const p=state.projects.find(x=>x.id===id);
+  openModal("작품 설정",`<form onsubmit="updateProject(event,'${id}')">
+    <label class="text-xs text-zinc-500">작품 제목</label><input name="title" value="${esc(p.title)}" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700">
+    <label class="mt-4 block text-xs text-zinc-500">장르</label><input name="genre" value="${esc(p.genre)}" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700">
+    <label class="mt-4 block text-xs text-zinc-500">설명</label><textarea name="description" rows="4" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700">${esc(p.description)}</textarea>
+    <div class="mt-6 flex justify-between"><button type="button" onclick="deleteProject('${id}')" class="text-sm text-red-500">작품 삭제</button><button class="rounded-xl bg-zinc-900 px-5 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">저장</button></div>
+  </form>`);
+}
+async function updateProject(e,id) {
+  e.preventDefault(); const p=state.projects.find(x=>x.id===id); const f=new FormData(e.target);
+  p.title=String(f.get("title")); p.genre=String(f.get("genre")); p.description=String(f.get("description")); p.updatedAt=now();
+  closeModal(); await saveProject(p); render();
+}
+async function deleteProject(id) {
+  if(!confirm("이 작품과 작품에 포함된 모든 데이터를 삭제할까요?")) return;
+  state.projects=state.projects.filter(p=>p.id!==id);
+  state.activeProjectId=state.projects[0]?.id||null;
+  markDirty();
+  closeModal();
+  render();
+}
+
+/* ========================= Character Studio ========================= */
+function renderCharacters() {
+  const p=activeProject();
+  return `<div class="fade">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><div class="text-xs font-bold tracking-[.2em] text-amber-500">CHARACTER STUDIO</div><h1 class="mt-2 text-3xl font-black">캐릭터 설정</h1><p class="mt-2 text-sm text-zinc-500">작품별 커스텀 템플릿으로 인물을 정리하세요.</p></div><div class="flex gap-2"><button onclick="templateManager()" class="rounded-xl border border-zinc-200 px-4 py-3 text-sm font-bold dark:border-zinc-700">템플릿 관리</button><button onclick="addCharacter()" class="rounded-xl bg-zinc-900 px-4 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">+ 캐릭터</button></div></div>
+    ${p.characters.length ? `<div class="mt-8 grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">${p.characters.map(characterCard).join("")}</div>` :
+    `<div class="mt-8 rounded-3xl border border-dashed border-zinc-300 p-12 text-center dark:border-zinc-700"><div class="text-4xl">♙</div><h2 class="mt-4 font-bold">첫 캐릭터를 만들어보세요.</h2><button onclick="addCharacter()" class="mt-5 rounded-xl bg-zinc-900 px-5 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">캐릭터 추가</button></div>`}
+  </div>`;
+}
+function characterCard(c) {
+  const image=c.imageUrl || "";
+  const p=activeProject();
+  return `<div class="overflow-hidden rounded-3xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
+    <div class="aspect-[4/3] bg-zinc-100 dark:bg-zinc-800">${image?`<img src="${esc(image)}" class="h-full w-full object-cover" onerror="this.style.display='none'">`:`<div class="flex h-full items-center justify-center text-4xl text-zinc-300">♙</div>`}</div>
+    <div class="p-4"><div class="flex items-start justify-between gap-2"><h2 class="font-black">${esc(c.name||"이름 없음")}</h2><button onclick="editCharacter('${c.id}')" class="text-zinc-400">•••</button></div>
+    <div class="mt-4 space-y-2">${(p?.templateFields||[]).filter(f=>c.fields?.[f.id]).slice(0,3).map(f=>`<div class="text-xs"><span class="text-zinc-400">${esc(f.name)}</span><div class="mt-0.5 truncate">${esc(c.fields[f.id])}</div></div>`).join("")}</div></div>
+  </div>`;
+}
+function addCharacter() {
+  const p=activeProject();
+  const fields={};
+  (p.templateFields||[]).forEach(f=>fields[f.id]="");
+  const c={id:uid(),name:"",imageUrl:"",fields,createdAt:now(),updatedAt:now()};
+  p.characters.unshift(c);
+  state.selectedCharacterId=c.id;
+  markDirty();
+  openCharacter(c);
+}
+function editCharacter(id) { const c=activeProject().characters.find(x=>x.id===id); openCharacter(c); }
+function openCharacter(c) {
+  pendingImage=null;
+  const p=activeProject();
+  if(!c.fields) c.fields={};
+  (p.templateFields||[]).forEach(f=>{
+    if(!(f.id in c.fields)) c.fields[f.id]="";
+  });
+  openModal("캐릭터 편집",`<form onsubmit="saveCharacter(event,'${c.id}')">
+    <div class="grid gap-5 md:grid-cols-[180px_1fr]">
+      <div><div id="character-preview" class="aspect-square overflow-hidden rounded-2xl bg-zinc-100 dark:bg-zinc-800">${c.imageUrl?`<img src="${esc(c.imageUrl)}" class="h-full w-full object-cover">`:`<div class="flex h-full items-center justify-center text-4xl text-zinc-300">♙</div>`}</div>
+      <input id="character-file" type="file" accept="image/*" onchange="previewCharacterImage(event)" class="mt-3 block w-full text-xs"></div>
+      <div><label class="text-xs text-zinc-500">이름</label><input name="name" value="${esc(c.name)}" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700">
+      <div class="mt-5 space-y-4">${p.templateFields.map(f=>`<div><label class="text-xs text-zinc-500">${esc(f.name)}</label><input name="field_${esc(f.id)}" value="${esc(c.fields?.[f.id]||"")}" placeholder="${esc(f.placeholder||"")}" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"></div>`).join("")}</div></div>
+    </div>
+    <div class="mt-6 flex justify-between"><button type="button" onclick="deleteCharacter('${c.id}')" class="text-sm text-red-500">삭제</button><button class="rounded-xl bg-zinc-900 px-5 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">저장</button></div>
+  </form>`);
+}
+function previewCharacterImage(e) {
+  const file=e.target.files?.[0]; if(!file) return;
+  if(!file.type.startsWith("image/")) return alert("이미지 파일만 업로드하세요.");
+  if(file.size>8*1024*1024) return alert("이미지는 8MB 이하만 가능합니다.");
+  const r=new FileReader();
+  r.onload=()=>{ pendingImage={name:file.name,type:file.type,data:r.result}; document.getElementById("character-preview").innerHTML=`<img src="${r.result}" class="h-full w-full object-cover">`; };
+  r.readAsDataURL(file);
+}
+async function saveCharacter(e,id) {
+  e.preventDefault(); const p=activeProject(), c=p.characters.find(x=>x.id===id), f=new FormData(e.target);
+  c.name=String(f.get("name")); c.updatedAt=now();
+  c.fields={}; p.templateFields.forEach(x=>c.fields[x.id]=String(f.get("field_"+x.id)||""));
+  if(pendingImage) {
+    try {
+      const r=await api("uploadImage",{userId:state.user.id,fileName:pendingImage.name,mimeType:pendingImage.type,data:pendingImage.data});
+      if(!r.success) throw new Error(r.message);
+      c.imageUrl=r.url;
+    } catch(err) { alert("이미지 업로드 실패: "+err.message); return; }
+  }
+  closeModal(); await saveProject(p); render();
+}
+async function deleteCharacter(id) {
+  if(!confirm("캐릭터를 삭제할까요?")) return;
+  const p=activeProject(); p.characters=p.characters.filter(c=>c.id!==id);
+  closeModal(); await saveProject(p); render();
+}
+function templateManager() {
+  const p=activeProject();
+  openModal("캐릭터 템플릿",`<div class="space-y-3">${p.templateFields.map(f=>`<div class="flex items-center gap-2 rounded-xl border border-zinc-200 p-3 dark:border-zinc-700"><div class="flex-1"><b class="text-sm">${esc(f.name)}</b><div class="text-[10px] text-zinc-500">${esc(f.placeholder||"")}</div></div><button onclick="editField('${f.id}')" class="text-xs text-zinc-500">수정</button><button onclick="removeField('${f.id}')" class="text-xs text-red-500">삭제</button></div>`).join("") || `<div class="text-sm text-zinc-500">커스텀 필드가 없습니다.</div>`}
+  <button onclick="addField()" class="mt-4 w-full rounded-xl border border-dashed border-zinc-300 py-3 text-sm font-bold dark:border-zinc-700">+ 필드 추가</button></div>`);
+}
+function addField() {
+  openModal("필드 추가",`<form onsubmit="saveField(event)"><label class="text-xs text-zinc-500">필드명</label><input name="name" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><label class="mt-4 block text-xs text-zinc-500">placeholder</label><input name="placeholder" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">추가</button></form>`);
+}
+async function saveField(e) {
+  e.preventDefault(); const f=new FormData(e.target), p=activeProject();
+  p.templateFields.push({id:uid(),name:String(f.get("name")),placeholder:String(f.get("placeholder"))});
+  closeModal(); await saveProject(p); templateManager();
+}
+function editField(id) {
+  const p=activeProject(), x=p.templateFields.find(f=>f.id===id);
+  openModal("필드 수정",`<form onsubmit="updateField(event,'${id}')"><label class="text-xs text-zinc-500">필드명</label><input name="name" value="${esc(x.name)}" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><label class="mt-4 block text-xs text-zinc-500">placeholder</label><input name="placeholder" value="${esc(x.placeholder||"")}" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">저장</button></form>`);
+}
+async function updateField(e,id) {
+  e.preventDefault(); const p=activeProject(), x=p.templateFields.find(f=>f.id===id), f=new FormData(e.target);
+  x.name=String(f.get("name")); x.placeholder=String(f.get("placeholder")); closeModal(); await saveProject(p); templateManager();
+}
+async function removeField(id) {
+  if(!confirm("이 필드를 템플릿에서 삭제할까요? 기존 캐릭터 값도 더 이상 표시되지 않습니다.")) return;
+  const p=activeProject(); p.templateFields=p.templateFields.filter(f=>f.id!==id);
+  closeModal(); await saveProject(p); templateManager();
+}
+
+/* ========================= Wiki ========================= */
+function renderWiki() {
+  const p=activeProject(), q=state.wikiQuery.toLowerCase();
+  const items=p.wiki.filter(x=>(x.title+" "+x.content+" "+x.category).toLowerCase().includes(q));
+  return `<div class="fade">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><div class="text-xs font-bold tracking-[.2em] text-amber-500">WORLD-BUILDING WIKI</div><h1 class="mt-2 text-3xl font-black">세계관 위키</h1><p class="mt-2 text-sm text-zinc-500">장소, 마법, 세력, 역사 등을 연결해서 기록하세요.</p></div><button onclick="addWiki()" class="rounded-xl bg-zinc-900 px-4 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">+ 문서</button></div>
+    <div class="mt-6 flex gap-2"><input value="${esc(state.wikiQuery)}" oninput="state.wikiQuery=this.value;render()" placeholder="위키 검색..." class="flex-1 rounded-xl border border-zinc-200 bg-white px-4 py-3 text-sm dark:border-zinc-700 dark:bg-zinc-900"><select onchange="filterWikiCategory(this.value)" class="rounded-xl border border-zinc-200 px-4 py-3 text-sm dark:border-zinc-700"><option value="">전체 카테고리</option>${["지리/장소","마법/시스템","세력/단체","역사/연표","기타"].map(c=>`<option>${c}</option>`).join("")}</select></div>
+    <div class="mt-6 grid gap-4 lg:grid-cols-2">${items.map(wikiCard).join("") || `<div class="rounded-2xl border border-dashed border-zinc-300 p-10 text-center text-sm text-zinc-500 dark:border-zinc-700">문서가 없습니다.</div>`}</div>
+  </div>`;
+}
+let wikiCategory="";
+function filterWikiCategory(v){ wikiCategory=v; render(); }
+function wikiCard(w) {
+  const linked=linkify(w.content);
+  return `<article class="rounded-3xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900"><div class="flex items-start justify-between"><div><span class="rounded-lg bg-zinc-100 px-2 py-1 text-[10px] font-bold dark:bg-zinc-800">${esc(w.category)}</span><h2 class="mt-3 text-xl font-black">${esc(w.title)}</h2></div><button onclick="editWiki('${w.id}')" class="text-zinc-400">•••</button></div><div class="mt-5 whitespace-pre-wrap text-sm leading-7 text-zinc-600 dark:text-zinc-300">${linked}</div></article>`;
+}
+function linkify(text="") {
+  let s=esc(text);
+  s=s.replace(/\[\[([^\]]+)\]\]/g,(m,name)=>`<span class="rounded bg-amber-100 px-1.5 py-0.5 text-amber-700 dark:bg-amber-950 dark:text-amber-300">[[${esc(name)}]]</span>`);
+  return s;
+}
+function addWiki() {
+  const w={id:uid(),title:"새 문서",category:"기타",content:"",createdAt:now(),updatedAt:now()};
+  activeProject().wiki.unshift(w); editWiki(w.id);
+}
+function editWiki(id) {
+  const w=activeProject().wiki.find(x=>x.id===id);
+  openModal("위키 문서",`<form onsubmit="saveWiki(event,'${id}')"><label class="text-xs text-zinc-500">제목</label><input name="title" value="${esc(w.title)}" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><label class="mt-4 block text-xs text-zinc-500">카테고리</label><select name="category" class="mt-2 w-full rounded-xl border border-zinc-300 px-4 py-3 dark:border-zinc-700">${["지리/장소","마법/시스템","세력/단체","역사/연표","기타"].map(c=>`<option ${w.category===c?"selected":""}>${c}</option>`).join("")}</select><label class="mt-4 block text-xs text-zinc-500">내용</label><textarea name="content" rows="12" placeholder="[[캐릭터 이름]], [[장소 이름]]처럼 입력하세요." class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 text-sm leading-6 dark:border-zinc-700">${esc(w.content)}</textarea><div class="mt-6 flex justify-between"><button type="button" onclick="deleteWiki('${id}')" class="text-sm text-red-500">삭제</button><button class="rounded-xl bg-zinc-900 px-5 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">저장</button></div></form>`);
+}
+async function saveWiki(e,id) {
+  e.preventDefault(); const p=activeProject(),w=p.wiki.find(x=>x.id===id),f=new FormData(e.target);
+  w.title=String(f.get("title")); w.category=String(f.get("category")); w.content=String(f.get("content")); w.updatedAt=now();
+  closeModal(); await saveProject(p); render();
+}
+async function deleteWiki(id) {
+  if(!confirm("문서를 삭제할까요?")) return;
+  const p=activeProject(); p.wiki=p.wiki.filter(w=>w.id!==id); closeModal(); await saveProject(p); render();
+}
+
+/* ========================= Freeboard ========================= */
+function renderPlot() {
+  const p=activeProject();
+  return `<div class="fade">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between"><div><div class="text-xs font-bold tracking-[.2em] text-amber-500">FREE STORYBOARD</div><h1 class="mt-2 text-3xl font-black">플롯 프리보드</h1><p class="mt-2 text-sm text-zinc-500">아이디어를 자유롭게 놓고 서로 연결하거나 연결을 끊을 수 있습니다.</p></div><div class="flex flex-wrap gap-2"><button onclick="setConnectionMode('connect')" id="connection-button" class="rounded-xl border border-zinc-200 px-4 py-3 text-sm font-bold dark:border-zinc-700 ${state.connectionMode==='connect'?'bg-zinc-900 text-white dark:bg-white dark:text-zinc-900':''}">연결하기</button><button onclick="setConnectionMode('disconnect')" id="disconnect-button" class="rounded-xl border border-zinc-200 px-4 py-3 text-sm font-bold dark:border-zinc-700 ${state.connectionMode==='disconnect'?'bg-red-500 text-white':''}">연결 끊기</button><button onclick="setConnectionMode(null)" class="rounded-xl border border-zinc-200 px-4 py-3 text-sm font-bold dark:border-zinc-700">선택 해제</button><button onclick="addPlotNode()" class="rounded-xl bg-zinc-900 px-4 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">+ 아이디어</button></div></div>
+    <div id="plot-board" class="relative mt-6 h-[72vh] min-h-[560px] overflow-hidden rounded-3xl border border-zinc-200 bg-zinc-100 dark:border-zinc-800 dark:bg-zinc-950" style="background-image:radial-gradient(circle,rgba(128,128,128,.18) 1px,transparent 1px);background-size:24px 24px">
+      <svg id="plot-svg" class="pointer-events-none absolute inset-0 h-full w-full text-zinc-500"></svg>
+      ${p.episodes.map(plotNode).join("")}
+      ${p.episodes.length?"":`<div class="pointer-events-none absolute inset-0 flex items-center justify-center"><div class="text-center"><div class="text-4xl">✦</div><div class="mt-3 font-bold">첫 아이디어를 배치해보세요.</div><div class="mt-1 text-xs text-zinc-500">노드를 드래그하고 연결하기/연결 끊기 모드에서 두 노드를 차례로 클릭하세요.</div></div></div>`}
+    </div>
+  </div>`;
+}
+function plotNode(n) {
+  return `<div data-node-id="${n.id}" class="plot-node absolute w-64 rounded-2xl border border-zinc-300 bg-white shadow-xl dark:border-zinc-700 dark:bg-zinc-900" style="left:${n.x||80}px;top:${n.y||80}px">
+    <div class="plot-header flex cursor-move items-center justify-between gap-2 rounded-t-2xl border-b border-zinc-200 px-4 py-3 dark:border-zinc-800" onmousedown="startDrag(event,'${n.id}')">
+      <div class="truncate text-sm font-black">${esc(n.title||"새 아이디어")}</div><button onclick="event.stopPropagation();deletePlotNode('${n.id}')" class="text-zinc-400 hover:text-red-500">×</button>
+    </div>
+    <div class="p-4" onclick="selectForConnection('${n.id}')">
+      <div class="line-clamp-5 whitespace-pre-wrap text-xs leading-5 text-zinc-600 dark:text-zinc-300">${esc(n.content||"내용 없음")}</div>
+      ${n.cues?`<div class="mt-3 rounded-xl bg-amber-50 p-3 dark:bg-amber-950/30"><div class="text-[10px] font-black text-amber-600">🎬 연출 포인트</div><div class="mt-1 line-clamp-3 text-[11px] leading-5">${esc(n.cues)}</div></div>`:""}
+      <button onclick="event.stopPropagation();editPlotNode('${n.id}')" class="mt-3 w-full rounded-lg bg-zinc-100 py-2 text-xs font-bold dark:bg-zinc-800">편집</button>
+    </div>
+  </div>`;
+}
+function setConnectionMode(mode) {
+  state.connectionMode=mode;
+  state.connectionStart=null;
+  document.querySelectorAll(".plot-node").forEach(x=>x.classList.remove("ring-2","ring-indigo-500","ring-red-500"));
+  const b=document.getElementById("connection-button");
+  const d=document.getElementById("disconnect-button");
+  if(b) b.classList.toggle("bg-zinc-900",mode==="connect");
+  if(b) b.classList.toggle("text-white",mode==="connect");
+  if(d) d.classList.toggle("bg-red-500",mode==="disconnect");
+  if(d) d.classList.toggle("text-white",mode==="disconnect");
+}
+
+function toggleConnectionMode(){ setConnectionMode(state.connectionMode ? null : "connect"); }
+
+function selectForConnection(id) {
+  if(!state.connectionMode) return;
+  const el=document.querySelector(`[data-node-id="${id}"]`);
+  if(!state.connectionStart){
+    state.connectionStart=id;
+    el?.classList.add("ring-2",state.connectionMode==="disconnect"?"ring-red-500":"ring-indigo-500");
+    return;
+  }
+  if(state.connectionStart===id) return;
+
+  const p=activeProject();
+  const from=p.episodes.find(x=>x.id===state.connectionStart);
+  const to=p.episodes.find(x=>x.id===id);
+  if(!from || !to) return;
+
+  from.links=Array.isArray(from.links)?from.links:[];
+  if(state.connectionMode==="connect"){
+    if(!from.links.includes(id)) from.links.push(id);
+  }else{
+    from.links=from.links.filter(x=>x!==id);
+    // 양방향으로 만들어진 기존 연결도 끊을 수 있게 제거
+    to.links=Array.isArray(to.links)?to.links.filter(x=>x!==from.id):[];
+  }
+
+  state.connectionStart=null;
+  document.querySelectorAll(".plot-node").forEach(x=>x.classList.remove("ring-2","ring-indigo-500","ring-red-500"));
+  markDirty();
+  drawConnections();
+}
+function addPlotNode() {
+  const p=activeProject(),n={id:uid(),title:"새 아이디어",content:"",cues:"",x:80+Math.random()*350,y:80+Math.random()*250,links:[],createdAt:now(),updatedAt:now()};
+  p.episodes.push(n); markDirty(); render(); setTimeout(()=>editPlotNode(n.id),50);
+}
+function editPlotNode(id) {
+  const n=activeProject().episodes.find(x=>x.id===id);
+  openModal("아이디어 편집",`<form onsubmit="savePlotNode(event,'${id}')"><label class="text-xs text-zinc-500">제목</label><input name="title" value="${esc(n.title)}" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><label class="mt-4 block text-xs text-zinc-500">아이디어 / 사건 / 장면</label><textarea name="content" rows="8" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700">${esc(n.content)}</textarea><label class="mt-4 block text-xs font-bold text-amber-600">🎬 연출 포인트</label><textarea name="cues" rows="5" class="mt-2 w-full rounded-xl border border-amber-200 bg-amber-50/40 px-4 py-3 dark:border-amber-900 dark:bg-amber-950/20">${esc(n.cues)}</textarea><div class="mt-6 flex justify-between"><button type="button" onclick="deletePlotNode('${id}')" class="text-sm text-red-500">삭제</button><button class="rounded-xl bg-zinc-900 px-5 py-3 text-sm font-bold text-white dark:bg-white dark:text-zinc-900">저장</button></div></form>`);
+}
+async function savePlotNode(e,id) {
+  e.preventDefault();const p=activeProject(),n=p.episodes.find(x=>x.id===id),f=new FormData(e.target);
+  n.title=String(f.get("title"));n.content=String(f.get("content"));n.cues=String(f.get("cues"));n.updatedAt=now();
+  closeModal();await saveProject(p);render();
+}
+async function deletePlotNode(id) {
+  if(!confirm("아이디어를 삭제할까요?"))return;
+  const p=activeProject();p.episodes=p.episodes.filter(n=>n.id!==id);p.episodes.forEach(n=>n.links=(n.links||[]).filter(x=>x!==id));
+  closeModal();await saveProject(p);render();
+}
+function startDrag(e,id) {
+  if(state.connectionMode)return;
+  const el=document.querySelector(`[data-node-id="${id}"]`),board=document.getElementById("plot-board");
+  const er=el.getBoundingClientRect(),br=board.getBoundingClientRect();
+  dragState={id,ox:e.clientX-er.left,oy:e.clientY-er.top,br};
+  document.addEventListener("mousemove",moveDrag);document.addEventListener("mouseup",stopDrag);
+}
+function moveDrag(e) {
+  if(!dragState)return;
+  const p=activeProject(),n=p.episodes.find(x=>x.id===dragState.id);if(!n)return;
+  n.x=Math.max(0,e.clientX-dragState.br.left-dragState.ox);
+  n.y=Math.max(0,e.clientY-dragState.br.top-dragState.oy);
+  const el=document.querySelector(`[data-node-id="${n.id}"]`);
+  if(el){el.style.left=n.x+"px";el.style.top=n.y+"px";}
+  if(!dragRaf){
+    dragRaf=requestAnimationFrame(()=>{dragRaf=0;drawConnections();});
+  }
+}
+function stopDrag(){
+  if(dragState){
+    markDirty();
+    drawConnections();
+  }
+  dragState=null;
+  document.removeEventListener("mousemove",moveDrag);
+  document.removeEventListener("mouseup",stopDrag);
+}
+function drawConnections() {
+  const p=activeProject(),svg=document.getElementById("plot-svg");
+  if(!svg) return;
+  const board=document.getElementById("plot-board");
+  if(!board) return;
+  const nodes=new Map(p.episodes.map(n=>[n.id,n]));
+  const w=board.clientWidth,h=board.clientHeight;
+  svg.setAttribute("viewBox",`0 0 ${w} ${h}`);
+
+  let paths=`<defs><marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="currentColor"/></marker></defs>`;
+  for(const n of p.episodes){
+    for(const tid of (n.links||[])){
+      const t=nodes.get(tid);
+      if(!t) continue;
+      const x1=n.x+256,y1=n.y+80,x2=t.x,y2=t.y+80,cx=(x1+x2)/2;
+      paths+=`<path d="M${x1} ${y1} C${cx} ${y1},${cx} ${y2},${x2} ${y2}" fill="none" stroke="currentColor" stroke-width="2" opacity=".5" marker-end="url(#arrow)"/>`;
+    }
+  }
+  svg.innerHTML=paths;
+}
+
+/* ========================= Modal ========================= */
+function openModal(title,body) {
+  document.getElementById("modal-root").innerHTML=`<div class="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-0 backdrop-blur-sm sm:items-center sm:p-5" onclick="if(event.target===this)closeModal()"><div class="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-t-3xl bg-white p-5 shadow-2xl dark:bg-zinc-900 sm:rounded-3xl sm:p-6"><div class="mb-5 flex items-center justify-between"><h2 class="text-xl font-black">${esc(title)}</h2><button onclick="closeModal()" class="rounded-xl px-3 py-2 text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800">×</button></div>${body}</div></div>`;
+}
+function closeModal(){document.getElementById("modal-root").innerHTML="";pendingImage=null;}
+
+async function boot() {
+  applyTheme();
+  state.user=sessionUser();
+  if(state.user) {
+    try {
+      await loadCloudData();
+      restoreLocalData();
+    } catch(e) { console.error(e); state.user=null; clearSession(); alert(e.message); }
+  }
+  render();
+}
+boot();
+</script>
+</body>
+</html>
