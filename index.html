@@ -30,6 +30,11 @@
     .plot-node { touch-action:none; user-select:none; }
     .scrollbar::-webkit-scrollbar { width:8px; height:8px; }
     .scrollbar::-webkit-scrollbar-thumb { background:#52525b; border-radius:999px; }
+    .btn-press { transform: translateY(1px) scale(.98); filter: brightness(.92); }
+    button { transition: transform .08s ease, filter .12s ease, opacity .12s ease; }
+    button:active { transform: translateY(1px) scale(.98); }
+    .loading-spinner { width:20px; height:20px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:spin .7s linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg) } }
   /* No freeboard connections */
 .connection-ui,
 .connect-mode,
@@ -46,6 +51,7 @@ button[aria-label*="연결"] { display:none !important; }
 <div id="app"></div>
 <div id="modal-root"></div>
 <div id="toast-root"></div>
+<div id="loading-root"></div>
 
 <script>
 /* ============================================================
@@ -53,14 +59,16 @@ button[aria-label*="연결"] { display:none !important; }
    Google Apps Script URL만 바꾸면 됩니다.
    ============================================================ */
 const CONFIG = {
-  GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbyR7VG5ejOPnwZP7MHkRObIB4sVdqdyb90vSPAmEVqSsYyi-MisWYkffEAPkJ0fIdRb/exec"
+  GOOGLE_APPS_SCRIPT_URL: "https://script.google.com/macros/s/AKfycbzyXPLlYRynTX0WKFXi8KXG2koDiXBEMgINDF8D8PDQ1U0ExibSbm9Jhx4cZZxqnEGkHg/exec"
 };
 
 const SESSION_KEY = "fictionfield_session";
 const THEME_KEY = "fictionfield_theme";
+const LANG_KEY = "fictionfield_lang";
 
 const state = {
   user: null,
+  lang: localStorage.getItem(LANG_KEY) || "ko",
   projects: [],
   activeProjectId: null,
   page: "dashboard",
@@ -76,13 +84,19 @@ let dragState = null;
 const LOCAL_DATA_PREFIX = "fictionfield_local_v2_";
 let cloudDirty = false;
 let dragRaf = 0;
+let audioCtx = null;
+let bgmNodes = null;
+let soundEnabled = localStorage.getItem("fictionfield_sound") !== "off";
+let bgmEnabled = localStorage.getItem("fictionfield_bgm") !== "off";
+let busyCount = 0;
 
 function localKey(){
   return LOCAL_DATA_PREFIX + (state.user?.id || "guest");
 }
 
 function markDirty(){
-  cloudDirty = true;
+  cloudDirty = !state.user?.guest;
+  if(state.user?.guest) return;
   try {
     localStorage.setItem(localKey(), JSON.stringify({
       userId: state.user?.id || null,
@@ -112,28 +126,23 @@ function restoreLocalData(){
 
 async function saveToCloudNow(showMessage=true){
   if(!state.user) return false;
+  if(state.user.guest){ toast(t("게스트 모드에서는 저장되지 않습니다.")); return false; }
+  setBusy(true,"저장 중...");
   try{
-    const result=await api("saveData",{
-      userId:state.user.id,
-      projects:state.projects || []
-    });
+    const result=await api("saveData",{userId:state.user.id,projects:state.projects||[]});
     if(!result.success) throw new Error(result.message || "저장 실패");
     cloudDirty=false;
-    localStorage.setItem(localKey(),JSON.stringify({
-      userId:state.user.id,
-      projects:state.projects || [],
-      savedAt:Date.now()
-    }));
-    if(showMessage) toast("Google Sheets에 저장되었습니다.");
+    localStorage.setItem(localKey(),JSON.stringify({userId:state.user.id,projects:state.projects||[],savedAt:Date.now()}));
+    if(showMessage) toast("저장되었습니다.");
     return true;
   }catch(e){
-    if(showMessage) alert("Google Sheets 저장 실패: "+e.message);
+    if(showMessage) alert("저장 실패: "+e.message);
     return false;
-  }
+  }finally{ setBusy(false); }
 }
 
 function saveOnExit(){
-  if(!cloudDirty || !state.user || !CONFIG.GOOGLE_APPS_SCRIPT_URL) return;
+  if(!cloudDirty || !state.user || state.user.guest || !CONFIG.GOOGLE_APPS_SCRIPT_URL) return;
   try{
     const body=JSON.stringify({
       action:"saveData",
@@ -178,6 +187,81 @@ const PRESETS = {
   ]
 };
 
+const I18N = {
+  ko: {},
+  en: {
+    "창작자의 개인 작업실":"A creative workspace", "로그인":"Log in", "회원가입":"Sign up",
+    "아이디":"Username", "비밀번호":"Password", "비밀번호 확인":"Confirm password",
+    "로그인으로 돌아가기":"Back to login", "계정이 없나요? 회원가입":"No account? Sign up",
+    "게스트로 체험하기":"Try as guest", "게스트 모드":"Guest mode", "게스트 모드에서는 저장되지 않습니다.":"Guest mode is not saved.",
+    "대시보드":"Dashboard", "캐릭터 설정":"Characters", "세계관 위키":"World Wiki", "플롯 프리보드":"Freeboard",
+    "프리보드":"Freeboard", "캐릭터":"Characters", "위키":"Wiki", "작품 대시보드":"Project Dashboard",
+    "아이디어부터 캐릭터와 세계관까지 한곳에서 관리하세요.":"Manage ideas, characters, and worldbuilding in one place.",
+    "+ 새 작품":"+ New Project", "새 작품":"New Project", "작품 만들기":"Create Project", "작품이 없습니다.":"No projects yet.",
+    "작품 제목":"Project title", "장르 / 프리셋":"Genre / Preset", "장르":"Genre", "설명":"Description",
+    "작품 설정":"Project Settings", "작품 삭제":"Delete Project", "저장":"Save", "저장되었습니다.":"Saved.",
+    "저장 중...":"Saving...", "저장 실패":"Save failed", "최근 수정":"Last edited",
+    "첫 작품을 만들어보세요.":"Create your first project.", "작품 설명을 입력해보세요.":"Add a project description.",
+    "캐릭터 설정":"Character Studio", "작품별 커스텀 템플릿으로 인물을 정리하세요.":"Organize characters with custom templates.",
+    "+ 캐릭터":"+ Character", "캐릭터 추가":"Add Character", "첫 캐릭터를 만들어보세요.":"Create your first character.",
+    "캐릭터 편집":"Edit Character", "이름":"Name", "이름 없음":"Unnamed", "삭제":"Delete", "편집":"Edit",
+    "템플릿 관리":"Template Manager", "캐릭터 템플릿":"Character Template", "필드 추가":"Add Field", "필드 수정":"Edit Field",
+    "필드명":"Field name", "추가":"Add", "수정":"Edit", "커스텀 필드가 없습니다.":"No custom fields.",
+    "장르 프리셋 반영":"Apply genre preset", "장르 프리셋이 반영되었습니다.":"Genre preset applied.",
+    "세계관 위키":"World Wiki", "장소, 마법, 세력, 역사 등을 연결해서 기록하세요.":"Record places, magic, factions, history, and more.",
+    "새 문서":"New Document", "문서":"Document", "문서가 없습니다.":"No documents.", "전체 카테고리":"All categories",
+    "제목":"Title", "카테고리":"Category", "내용":"Content", "문서 삭제":"Delete document",
+    "아이디어":"Idea", "아이디어 편집":"Edit Idea", "아이디어 / 사건 / 장면":"Idea / Event / Scene",
+    "아이디어를 자유롭게 놓고 서로 연결하거나 연결을 끊을 수 있습니다.":"Place ideas freely and connect or disconnect them.",
+    "연결하기":"Connect", "연결 끊기":"Disconnect", "선택 해제":"Clear selection", "+ 아이디어":"+ Idea",
+    "첫 아이디어를 배치해보세요.":"Place your first idea.",
+    "노드를 드래그하고 연결하기/연결 끊기 모드에서 두 노드를 차례로 클릭하세요.":"Drag nodes. In Connect or Disconnect mode, click two nodes in order.",
+    "로그아웃":"Log out", "도움말":"Help", "언어":"Language", "한국어":"Korean", "영어":"English",
+    "테마":"Theme", "소리":"Sound", "배경음":"BGM", "처리 중입니다...":"Processing...",
+    "데이터 불러오는 중...":"Loading data...", "작품 데이터 확인 중...":"Checking project data...",
+    "로그인 중...":"Logging in...", "회원가입 중...":"Signing up...", "이미지 업로드 중...":"Uploading image...",
+    "서버 응답을 기다리는 중입니다.":"Waiting for server response.",
+    "게스트 모드에서는 작업 내용을 저장하지 않습니다. 새로고침하거나 탭을 닫으면 사라집니다.":"Guest mode does not save your work. Your changes disappear when you refresh or close the tab.",
+    "게스트 모드로 작업을 미리 체험해볼 수 있습니다.":"Try FictionField without an account in Guest mode.",
+    "도움말":"Help",
+    "게스트로 체험하기":"Try as guest", "게스트 모드로 시작했습니다.":"Guest mode started.",
+    "작품을 만들고 선택한 작품의 캐릭터, 위키, 프리보드를 관리합니다.":"Create projects and manage their characters, wiki, and freeboard.",
+    "템플릿 관리에서 장르 프리셋을 적용하거나 필드를 직접 추가할 수 있습니다.":"Apply a genre preset or add custom fields in Template Manager.",
+    "문서를 카테고리별로 정리하고 [[캐릭터 이름]] 형식으로 내부 연결용 표기를 남길 수 있습니다.":"Organize documents by category and use [[Character Name]] notation for internal references.",
+    "아이디어 노드를 자유롭게 배치하고 연결/연결 끊기를 사용할 수 있습니다.":"Place idea nodes freely and use Connect or Disconnect.",
+    "저장 버튼을 눌렀을 때 Google Sheets에 동기화됩니다. 작업 중에는 브라우저에 임시 저장됩니다.":"Press Save to sync with Google Sheets. Work is cached in the browser while you edit."
+    ,"현재 게스트 모드로 사용 중입니다. 작업 내용은 저장되지 않습니다.":"You are currently using Guest Mode. Your work will not be saved."
+    ,"게스트 모드 - 저장 안 됨":"Guest Mode - Not Saved"
+    ,"로그인 / 회원가입":"Log in / Sign up"
+    ,"게스트 모드에서는 저장되지 않습니다.":"Guest Mode does not save your work."
+  }
+};
+function t(text){ return (state.lang === "en" && I18N.en[text]) ? I18N.en[text] : text; }
+function setLanguage(lang){ state.lang=lang==="en"?"en":"ko"; localStorage.setItem(LANG_KEY,state.lang); render(); toast(state.lang==="en"?"Language: English":"언어: 한국어"); }
+function languageControl(){ return `<select onchange="setLanguage(this.value)" class="rounded-lg border border-zinc-200 bg-transparent px-2 py-1 text-[11px] dark:border-zinc-700"><option value="ko" ${state.lang==="ko"?"selected":""}>한국어</option><option value="en" ${state.lang==="en"?"selected":""}>English</option></select>`; }
+function translatePage(){
+  if(state.lang!=="en") return;
+  const walk=(node)=>{
+    if(node.nodeType===3){ const v=node.nodeValue.trim(); if(I18N.en[v]) node.nodeValue=node.nodeValue.replace(v,I18N.en[v]); return; }
+    if(node.nodeType!==1) return;
+    ["placeholder","title","aria-label"].forEach(a=>{ if(node.hasAttribute(a)){ const v=node.getAttribute(a); if(I18N.en[v]) node.setAttribute(a,I18N.en[v]); }});
+    node.childNodes.forEach(walk);
+  };
+  walk(document.getElementById("app")); walk(document.getElementById("modal-root"));
+}
+
+function openHelp(){
+  const title=t("도움말");
+  openModal(title,`<div class="space-y-5 text-sm leading-6">
+    <div><h3 class="font-black">${t("대시보드")}</h3><p class="mt-1 text-zinc-500">${t("작품을 만들고 선택한 작품의 캐릭터, 위키, 프리보드를 관리합니다.")}</p></div>
+    <div><h3 class="font-black">${t("캐릭터 설정")}</h3><p class="mt-1 text-zinc-500">${t("템플릿 관리에서 장르 프리셋을 적용하거나 필드를 직접 추가할 수 있습니다.")}</p></div>
+    <div><h3 class="font-black">${t("세계관 위키")}</h3><p class="mt-1 text-zinc-500">${t("문서를 카테고리별로 정리하고 [[캐릭터 이름]] 형식으로 내부 연결용 표기를 남길 수 있습니다.")}</p></div>
+    <div><h3 class="font-black">${t("프리보드")}</h3><p class="mt-1 text-zinc-500">${t("아이디어 노드를 자유롭게 배치하고 연결/연결 끊기를 사용할 수 있습니다.")}</p></div>
+    <div><h3 class="font-black">${t("저장")}</h3><p class="mt-1 text-zinc-500">${t("저장 버튼을 눌렀을 때 Google Sheets에 동기화됩니다. 작업 중에는 브라우저에 임시 저장됩니다.")}</p></div>
+    <div class="rounded-2xl border border-amber-200 bg-amber-50 p-4 dark:border-amber-900 dark:bg-amber-950/30"><h3 class="font-black text-amber-700 dark:text-amber-400">${t("게스트 모드")}</h3><p class="mt-1 text-zinc-600 dark:text-zinc-300">${t("게스트 모드에서는 작업 내용을 저장하지 않습니다. 새로고침하거나 탭을 닫으면 사라집니다.")}</p></div>
+  </div>`);
+}
+
 function uid() {
   return crypto.randomUUID ? crypto.randomUUID() :
     Date.now().toString(36) + Math.random().toString(36).slice(2);
@@ -200,14 +284,25 @@ function toast(message) {
 function activeProject() {
   return state.projects.find(p => p.id === state.activeProjectId) || null;
 }
+function presetFieldsForGenre(genre){
+  return (PRESETS[genre] || []).map(([name,placeholder])=>({id:uid(),name,placeholder}));
+}
 function normalizeProject(p) {
+  const hadTemplateArray = Array.isArray(p.templateFields);
+  let templateFields = hadTemplateArray ? p.templateFields : presetFieldsForGenre(p.genre || "판타지");
+  const templateInitialized = p.templateInitialized === true;
+  // 구버전 프로젝트가 템플릿 정보를 아예 갖고 있지 않거나 비어 있으면 장르 프리셋을 한 번만 자동 적용합니다.
+  if ((!hadTemplateArray || (!templateFields.length && !templateInitialized)) && PRESETS[p.genre]) {
+    templateFields = presetFieldsForGenre(p.genre);
+  }
   return {
     id:p.id || uid(),
     title:p.title || "제목 없는 작품",
     genre:p.genre || "기타",
     description:p.description || "",
     updatedAt:p.updatedAt || now(),
-    templateFields:Array.isArray(p.templateFields) ? p.templateFields : [],
+    templateFields,
+    templateInitialized:true,
     characters:Array.isArray(p.characters) ? p.characters : [],
     wiki:Array.isArray(p.wiki) ? p.wiki : [],
     episodes:Array.isArray(p.episodes) ? p.episodes : []
@@ -217,7 +312,7 @@ function newProject(title="새 작품", genre="판타지") {
   const fields = (PRESETS[genre] || []).map(([name,placeholder])=>({id:uid(),name,placeholder}));
   return normalizeProject({
     id:uid(), title, genre, description:"",
-    updatedAt:now(), templateFields:fields,
+    updatedAt:now(), templateFields:fields, templateInitialized:true,
     characters:[], wiki:[], episodes:[]
   });
 }
@@ -233,15 +328,73 @@ async function hashPassword(password) {
   return Array.from(new Uint8Array(hash)).map(b => b.toString(16).padStart(2,"0")).join("");
 }
 
+function setBusy(on, message="처리 중입니다..."){
+  busyCount += on ? 1 : -1;
+  if(busyCount<0) busyCount=0;
+  const root=document.getElementById("loading-root");
+  if(!root) return;
+  if(busyCount>0){
+    root.innerHTML=`<div class="fixed inset-0 z-[200] flex items-center justify-center bg-black/45 p-5 backdrop-blur-sm">
+      <div class="flex min-w-[260px] items-center gap-4 rounded-2xl border border-zinc-200 bg-white px-5 py-4 shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
+        <div class="loading-spinner"></div><div><div class="text-sm font-black">${esc(message)}</div><div class="mt-1 text-[11px] text-zinc-500">Google 서버 응답을 기다리는 중입니다.</div></div>
+      </div></div>`;
+  } else root.innerHTML="";
+}
+function ensureAudio(){
+  if(!soundEnabled) return null;
+  try{
+    if(!audioCtx) audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+    if(audioCtx.state==='suspended') audioCtx.resume();
+    return audioCtx;
+  }catch(e){ return null; }
+}
+function playClick(){
+  const ctx=ensureAudio(); if(!ctx) return;
+  const o=ctx.createOscillator(), g=ctx.createGain();
+  o.type='sine'; o.frequency.setValueAtTime(520,ctx.currentTime); o.frequency.exponentialRampToValueAtTime(760,ctx.currentTime+.045);
+  g.gain.setValueAtTime(.0001,ctx.currentTime); g.gain.exponentialRampToValueAtTime(.035,ctx.currentTime+.008); g.gain.exponentialRampToValueAtTime(.0001,ctx.currentTime+.07);
+  o.connect(g).connect(ctx.destination); o.start(); o.stop(ctx.currentTime+.075);
+}
+function startBgm(){
+  if(!bgmEnabled || bgmNodes) return;
+  const ctx=ensureAudio(); if(!ctx) return;
+  const master=ctx.createGain(); master.gain.value=.018; master.connect(ctx.destination);
+  const notes=[130.81,155.56,196,233.08];
+  const os=notes.map((freq,i)=>{ const o=ctx.createOscillator(); const g=ctx.createGain(); o.type='sine'; o.frequency.value=freq; g.gain.value=(i===0?.5:.22); o.connect(g).connect(master); o.start(); return o; });
+  bgmNodes={master,os};
+}
+function stopBgm(){
+  if(!bgmNodes) return;
+  try{bgmNodes.os.forEach(o=>o.stop());}catch(e){}
+  bgmNodes=null;
+}
+function initSound(){
+  document.addEventListener('pointerdown',e=>{
+    if(e.target.closest('button')) playClick();
+    if(bgmEnabled) startBgm();
+  },{passive:true});
+}
+function toggleSound(){ soundEnabled=!soundEnabled; localStorage.setItem('fictionfield_sound',soundEnabled?'on':'off'); if(soundEnabled) playClick(); render(); }
+function toggleBgm(){ bgmEnabled=!bgmEnabled; localStorage.setItem('fictionfield_bgm',bgmEnabled?'on':'off'); if(bgmEnabled) startBgm(); else stopBgm(); render(); }
+
 async function api(action, payload={}) {
   if (!CONFIG.GOOGLE_APPS_SCRIPT_URL || CONFIG.GOOGLE_APPS_SCRIPT_URL.includes("여기에_")) {
     throw new Error("Google Apps Script URL을 index.html의 CONFIG에 입력하세요.");
   }
-  const r = await fetch(CONFIG.GOOGLE_APPS_SCRIPT_URL, {
-    method:"POST",
-    headers:{"Content-Type":"text/plain;charset=utf-8"},
-    body:JSON.stringify({action,...payload})
-  });
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),20000);
+  let r;
+  try{
+    r = await fetch(CONFIG.GOOGLE_APPS_SCRIPT_URL, {
+      method:"POST",
+      headers:{"Content-Type":"text/plain;charset=utf-8"},
+      body:JSON.stringify({action,...payload}),
+      signal:controller.signal
+    });
+  }catch(err){
+    if(err.name==='AbortError') throw new Error('서버 응답이 너무 오래 걸립니다. 잠시 후 다시 시도해주세요.');
+    throw err;
+  }finally{ clearTimeout(timer); }
   const text = await r.text();
   try { return JSON.parse(text); }
   catch { throw new Error(text || "서버 응답 오류"); }
@@ -250,17 +403,21 @@ async function api(action, payload={}) {
 async function login(e) {
   e.preventDefault();
   const f = new FormData(e.target);
+  const username=String(f.get("username")||"").trim();
+  const password=String(f.get("password")||"");
+  setBusy(true,"로그인 중...");
   try {
-    const result = await api("login", {
-      username:String(f.get("username")).trim(),
-      passwordHash:await hashPassword(String(f.get("password")))
-    });
-    if (!result.success) return alert(result.message);
-    setSession(result.user);
-    state.user=result.user;
-    await loadCloudData();
-    render();
+    const result = await api("login", {username,passwordHash:await hashPassword(password)});
+    if (!result.success) { alert(result.message); return; }
+    setSession(result.user); state.user=result.user;
+    const hadLocal=restoreLocalData();
+    if(hadLocal){ render(); setBusy(false); setBusy(true,"작품 데이터 확인 중..."); }
+    const cloud=await loadCloudData();
+    if(cloud) render();
+    closeModal();
+    toast("로그인되었습니다.");
   } catch(err) { alert(err.message); }
+  finally { setBusy(false); render(); }
 }
 
 async function signup(e) {
@@ -272,55 +429,81 @@ async function signup(e) {
   if (!username) return alert("아이디를 입력하세요.");
   if (password!==confirm) return alert("비밀번호가 일치하지 않습니다.");
   if (password.length<6) return alert("비밀번호는 6자 이상이어야 합니다.");
+  setBusy(true,"회원가입 중...");
   try {
     const passwordHash=await hashPassword(password);
     const result=await api("signup",{username,passwordHash});
-    if (!result.success) return alert(result.message || "회원가입에 실패했습니다.");
-    state.user=result.user;
-    setSession(result.user);
-    state.projects=[]; state.activeProjectId=null; state.page="dashboard";
-    await loadCloudData();
+    if (!result.success) { alert(result.message || "회원가입에 실패했습니다."); return; }
+    state.user=result.user; setSession(result.user); state.projects=[]; state.activeProjectId=null; state.page="dashboard";
     render();
+    closeModal();
     toast("회원가입 및 로그인이 완료되었습니다.");
+    // 신규 계정은 데이터가 없으므로 불필요한 초기 load 요청을 생략합니다.
   } catch(err) { alert("회원가입 오류: " + err.message); }
+  finally { setBusy(false); }
+}
+
+function enterGuest(){
+  state.user={id:"guest",username:"Guest",guest:true};
+  state.projects=[];
+  state.activeProjectId=null;
+  state.page="dashboard";
+  state.selectedCharacterId=null;
+  state.selectedWikiId=null;
+  cloudDirty=false;
+  closeModal();
+  render();
+  toast(t("게스트 모드로 시작했습니다."));
 }
 
 function showLogin() {
-  document.getElementById("auth-content").innerHTML = loginForm();
+  const el=document.getElementById("auth-content");
+  if(el){ el.innerHTML=loginForm(); return; }
+  openAuthModal("login");
 }
 function showSignup() {
-  document.getElementById("auth-content").innerHTML = signupForm();
+  const el=document.getElementById("auth-content");
+  if(el){ el.innerHTML=signupForm(); return; }
+  openAuthModal("signup");
 }
+function openAuthModal(mode="login"){
+  const title=mode==="signup"?t("회원가입"):t("로그인");
+  openModal(title, `<div id="auth-modal-content">${mode==="signup"?signupForm():loginForm()}</div>`);
+}
+
 function loginForm() {
   return `<form onsubmit="login(event)">
-    <h2 class="text-xl font-black">로그인</h2>
-    <label class="mt-6 block text-xs text-zinc-500">아이디</label>
+    <h2 class="text-xl font-black">${t("로그인")}</h2>
+    <label class="mt-6 block text-xs text-zinc-500">${t("아이디")}</label>
     <input name="username" autocomplete="username" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
-    <label class="mt-4 block text-xs text-zinc-500">비밀번호</label>
+    <label class="mt-4 block text-xs text-zinc-500">${t("비밀번호")}</label>
     <input name="password" type="password" autocomplete="current-password" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
-    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">로그인</button>
-    <button type="button" onclick="showSignup()" class="mt-3 w-full py-2 text-sm text-zinc-500">계정이 없나요? 회원가입</button>
+    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">${t("로그인")}</button>
+    <button type="button" onclick="showSignup()" class="mt-3 w-full py-2 text-sm text-zinc-500">${t("계정이 없나요? 회원가입")}</button><button type="button" onclick="enterGuest()" class="mt-2 w-full rounded-xl border border-zinc-200 py-3 text-sm font-bold dark:border-zinc-700">${t("게스트로 체험하기")}</button>
   </form>`;
 }
 function signupForm() {
   return `<form onsubmit="signup(event)">
-    <h2 class="text-xl font-black">회원가입</h2>
-    <label class="mt-6 block text-xs text-zinc-500">아이디</label>
+    <h2 class="text-xl font-black">${t("회원가입")}</h2>
+    <label class="mt-6 block text-xs text-zinc-500">${t("아이디")}</label>
     <input name="username" minlength="4" required autocomplete="username" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
-    <label class="mt-4 block text-xs text-zinc-500">비밀번호</label>
+    <label class="mt-4 block text-xs text-zinc-500">${t("비밀번호")}</label>
     <input name="password" type="password" minlength="6" required autocomplete="new-password" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
-    <label class="mt-4 block text-xs text-zinc-500">비밀번호 확인</label>
+    <label class="mt-4 block text-xs text-zinc-500">${t("비밀번호 확인")}</label>
     <input name="confirm" type="password" minlength="6" required autocomplete="new-password" class="mt-2 w-full rounded-xl border border-zinc-300 bg-white px-4 py-3 dark:border-zinc-700 dark:bg-zinc-800">
-    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">회원가입</button>
-    <button type="button" onclick="showLogin()" class="mt-3 w-full py-2 text-sm text-zinc-500">로그인으로 돌아가기</button>
+    <button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">${t("회원가입")}</button>
+    <button type="button" onclick="showLogin()" class="mt-3 w-full py-2 text-sm text-zinc-500">${t("로그인으로 돌아가기")}</button><button type="button" onclick="enterGuest()" class="mt-2 w-full rounded-xl border border-zinc-200 py-3 text-sm font-bold dark:border-zinc-700">${t("게스트로 체험하기")}</button>
   </form>`;
 }
 
 async function loadCloudData() {
   const result=await api("loadData",{userId:state.user.id});
-  if (!result.success) throw new Error(result.message);
+  if (!result.success) throw new Error(result.message || "데이터를 불러오지 못했습니다.");
   state.projects=(result.projects||[]).map(normalizeProject);
   if (!state.projects.some(p=>p.id===state.activeProjectId)) state.activeProjectId=state.projects[0]?.id||null;
+  cloudDirty=false;
+  localStorage.setItem(localKey(),JSON.stringify({userId:state.user.id,projects:state.projects,savedAt:Date.now()}));
+  return true;
 }
 
 async function saveProject(project) {
@@ -349,9 +532,10 @@ function renderAuth() {
   return `<div class="min-h-screen flex items-center justify-center bg-zinc-100 p-5 dark:bg-zinc-950">
     <div class="w-full max-w-md">
       <div class="mb-8 text-center">
+        <div class="mb-4 flex justify-end">${languageControl()}</div>
         <div class="mx-auto flex h-16 w-16 items-center justify-center rounded-2xl bg-zinc-900 text-2xl font-black text-white dark:bg-white dark:text-zinc-900">F</div>
         <h1 class="mt-5 text-3xl font-black">FictionField</h1>
-        <p class="mt-2 text-sm text-zinc-500">창작자의 개인 작업실</p>
+        <p class="mt-2 text-sm text-zinc-500">${t("창작자의 개인 작업실")}</p>
       </div>
       <div class="rounded-3xl border border-zinc-200 bg-white p-6 shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
         <div id="auth-content">${loginForm()}</div>
@@ -375,16 +559,18 @@ function sidebar() {
       ${projectList()}
     </div>
     <div class="border-t border-zinc-200 p-3 dark:border-zinc-800">
-      <button onclick="saveToCloudNow()" class="mb-3 w-full rounded-xl bg-zinc-900 px-3 py-2.5 text-xs font-black text-white dark:bg-white dark:text-zinc-900">☁ Google Sheets 저장</button>
-      <div class="mb-2 flex items-center justify-between px-2"><span class="truncate text-xs font-semibold">${esc(state.user?.username||"")}</span><button onclick="toggleTheme()" class="rounded-lg px-2 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800">☼/☾</button></div>
-      <button onclick="logout()" class="w-full rounded-xl px-3 py-2 text-left text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800">로그아웃</button>
+      <button onclick="saveToCloudNow()" class="mb-3 w-full rounded-xl bg-zinc-900 px-3 py-2.5 text-xs font-black text-white dark:bg-white dark:text-zinc-900">${state.user?.guest?t("게스트 모드 - 저장 안 됨"):t("저장")}</button>
+      <div class="mb-2 flex items-center justify-between px-2"><span class="truncate text-xs font-semibold">${esc(state.user?.username||"")}</span><div class="flex gap-1"><button onclick="toggleSound()" class="rounded-lg px-2 py-1 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-800">${soundEnabled?'🔊':'🔇'}</button><button onclick="toggleBgm()" class="rounded-lg px-2 py-1 text-[11px] hover:bg-zinc-100 dark:hover:bg-zinc-800">${bgmEnabled?'🎵':'🎵̸'}</button><button onclick="toggleTheme()" class="rounded-lg px-2 py-1 text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800">☼/☾</button></div></div>
+      <div class="mb-2 flex items-center justify-between px-2"><button onclick="openHelp()" class="text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100">? ${t("도움말")}</button>${languageControl()}</div>${state.user?.guest
+  ? `<button onclick="showLogin()" class="w-full rounded-xl px-3 py-2 text-left text-xs font-bold text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800">${t("로그인 / 회원가입")}</button>`
+  : `<button onclick="logout()" class="w-full rounded-xl px-3 py-2 text-left text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800">${t("로그아웃")}</button>`}
     </div>
   </aside>`;
 }
 function mobileNav() {
   return `<div class="sticky top-0 z-20 flex items-center gap-2 overflow-x-auto border-b border-zinc-200 bg-white/95 p-2 backdrop-blur dark:border-zinc-800 dark:bg-zinc-900/95 md:hidden">
     ${[["dashboard","대시보드"],["characters","캐릭터"],["wiki","위키"],["plot","프리보드"]].map(([a,b])=>`<button onclick="navigate('${a}')" class="whitespace-nowrap rounded-lg px-3 py-2 text-xs font-semibold ${state.page===a?"bg-zinc-900 text-white dark:bg-white dark:text-zinc-900":"text-zinc-500"}">${b}</button>`).join("")}
-    <button onclick="saveToCloudNow()" class="rounded-lg bg-zinc-900 px-3 py-2 text-xs font-bold text-white dark:bg-white dark:text-zinc-900">저장</button><button onclick="toggleTheme()" class="rounded-lg px-3 py-2 text-xs">☼/☾</button>
+    <button onclick="saveToCloudNow()" class="rounded-lg bg-zinc-900 px-3 py-2 text-xs font-bold text-white dark:bg-white dark:text-zinc-900">저장</button><button onclick="toggleSound()" class="rounded-lg px-3 py-2 text-xs">${soundEnabled?"🔊":"🔇"}</button><button onclick="toggleBgm()" class="rounded-lg px-3 py-2 text-xs">${bgmEnabled?"🎵":"🎵̸"}</button><button onclick="toggleTheme()" class="rounded-lg px-3 py-2 text-xs">☼/☾</button><button onclick="openHelp()" class="rounded-lg px-3 py-2 text-xs">?</button>${languageControl()}
   </div>`;
 }
 function projectList() {
@@ -394,8 +580,24 @@ function projectList() {
   </div>`;
 }
 
+function guestAuthBar(){
+  if(!state.user?.guest) return "";
+  return `<div class="sticky top-0 z-40 border-b border-zinc-200 bg-white/95 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/95">
+    <div class="mx-auto flex max-w-7xl items-center justify-between gap-3 px-4 py-2 sm:px-6 lg:px-8 md:pl-72">
+      <div class="flex min-w-0 items-center gap-2 text-xs">
+        <span class="rounded-full bg-amber-100 px-2.5 py-1 font-black text-amber-800 dark:bg-amber-950 dark:text-amber-300">GUEST</span>
+        <span class="truncate text-zinc-500">${t("현재 게스트 모드로 사용 중입니다. 작업 내용은 저장되지 않습니다.")}</span>
+      </div>
+      <div class="flex shrink-0 items-center gap-2">
+        ${languageControl()}
+        <button onclick="showLogin()" class="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-bold transition active:scale-95 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800">${t("로그인")}</button>
+        <button onclick="showSignup()" class="rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-bold text-white transition active:scale-95 hover:opacity-90 dark:bg-white dark:text-zinc-900">${t("회원가입")}</button>
+      </div>
+    </div>
+  </div>`;
+}
 function appShell(content) {
-  return `<div class="min-h-screen">${sidebar()}<div class="md:pl-64">${mobileNav()}<main class="mx-auto max-w-7xl p-4 sm:p-6 lg:p-8">${content}</main></div></div>`;
+  return `<div class="min-h-screen">${guestAuthBar()}${sidebar()}<div class="md:pl-64">${mobileNav()}<main class="mx-auto max-w-7xl p-4 sm:p-6 lg:p-8">${content}</main></div></div>`;
 }
 
 function render() {
@@ -410,6 +612,7 @@ function render() {
   else content=renderPlot();
   app.innerHTML=appShell(content);
   if (state.page==="plot") setTimeout(drawConnections,0);
+  requestAnimationFrame(translatePage);
 }
 
 function navigate(page) { state.page=page; render(); }
@@ -484,7 +687,7 @@ function characterCard(c) {
   return `<div class="overflow-hidden rounded-3xl border border-zinc-200 bg-white shadow-sm dark:border-zinc-800 dark:bg-zinc-900">
     <div class="aspect-[4/3] bg-zinc-100 dark:bg-zinc-800">${image?`<img src="${esc(image)}" class="h-full w-full object-cover" onerror="this.style.display='none'">`:`<div class="flex h-full items-center justify-center text-4xl text-zinc-300">♙</div>`}</div>
     <div class="p-4"><div class="flex items-start justify-between gap-2"><h2 class="font-black">${esc(c.name||"이름 없음")}</h2><button onclick="editCharacter('${c.id}')" class="text-zinc-400">•••</button></div>
-    <div class="mt-4 space-y-2">${(p?.templateFields||[]).filter(f=>c.fields?.[f.id]).slice(0,3).map(f=>`<div class="text-xs"><span class="text-zinc-400">${esc(f.name)}</span><div class="mt-0.5 truncate">${esc(c.fields[f.id])}</div></div>`).join("")}</div></div>
+    <div class="mt-4 space-y-2">${(p?.templateFields||[]).slice(0,3).map(f=>`<div class="text-xs"><span class="text-zinc-400">${esc(f.name)}</span><div class="mt-0.5 truncate">${esc(c.fields?.[f.id]||"—")}</div></div>`).join("")}</div></div>
   </div>`;
 }
 function addCharacter() {
@@ -502,9 +705,11 @@ function openCharacter(c) {
   pendingImage=null;
   const p=activeProject();
   if(!c.fields) c.fields={};
+  let fieldsAdded=false;
   (p.templateFields||[]).forEach(f=>{
-    if(!(f.id in c.fields)) c.fields[f.id]="";
+    if(!(f.id in c.fields)){ c.fields[f.id]=""; fieldsAdded=true; }
   });
+  if(fieldsAdded) markDirty();
   openModal("캐릭터 편집",`<form onsubmit="saveCharacter(event,'${c.id}')">
     <div class="grid gap-5 md:grid-cols-[180px_1fr]">
       <div><div id="character-preview" class="aspect-square overflow-hidden rounded-2xl bg-zinc-100 dark:bg-zinc-800">${c.imageUrl?`<img src="${esc(c.imageUrl)}" class="h-full w-full object-cover">`:`<div class="flex h-full items-center justify-center text-4xl text-zinc-300">♙</div>`}</div>
@@ -528,11 +733,17 @@ async function saveCharacter(e,id) {
   c.name=String(f.get("name")); c.updatedAt=now();
   c.fields={}; p.templateFields.forEach(x=>c.fields[x.id]=String(f.get("field_"+x.id)||""));
   if(pendingImage) {
-    try {
-      const r=await api("uploadImage",{userId:state.user.id,fileName:pendingImage.name,mimeType:pendingImage.type,data:pendingImage.data});
-      if(!r.success) throw new Error(r.message);
-      c.imageUrl=r.url;
-    } catch(err) { alert("이미지 업로드 실패: "+err.message); return; }
+    if(state.user?.guest){
+      c.imageUrl=pendingImage.data;
+    }else{
+      setBusy(true,"이미지 업로드 중...");
+      try {
+        const r=await api("uploadImage",{userId:state.user.id,fileName:pendingImage.name,mimeType:pendingImage.type,data:pendingImage.data});
+        if(!r.success) throw new Error(r.message);
+        c.imageUrl=r.url;
+      } catch(err) { alert("이미지 업로드 실패: "+err.message); return; }
+      finally { setBusy(false); }
+    }
   }
   closeModal(); await saveProject(p); render();
 }
@@ -544,8 +755,22 @@ async function deleteCharacter(id) {
 function templateManager() {
   const p=activeProject();
   openModal("캐릭터 템플릿",`<div class="space-y-3">${p.templateFields.map(f=>`<div class="flex items-center gap-2 rounded-xl border border-zinc-200 p-3 dark:border-zinc-700"><div class="flex-1"><b class="text-sm">${esc(f.name)}</b><div class="text-[10px] text-zinc-500">${esc(f.placeholder||"")}</div></div><button onclick="editField('${f.id}')" class="text-xs text-zinc-500">수정</button><button onclick="removeField('${f.id}')" class="text-xs text-red-500">삭제</button></div>`).join("") || `<div class="text-sm text-zinc-500">커스텀 필드가 없습니다.</div>`}
-  <button onclick="addField()" class="mt-4 w-full rounded-xl border border-dashed border-zinc-300 py-3 text-sm font-bold dark:border-zinc-700">+ 필드 추가</button></div>`);
+  <div class="mt-4 grid grid-cols-2 gap-2"><button onclick="addField()" class="w-full rounded-xl border border-dashed border-zinc-300 py-3 text-sm font-bold dark:border-zinc-700">+ 필드 추가</button><button onclick="applyPresetToTemplate()" class="w-full rounded-xl border border-zinc-300 py-3 text-sm font-bold dark:border-zinc-700">장르 프리셋 반영</button></div></div>`);
 }
+function applyPresetToTemplate(){
+  const p=activeProject();
+  if(!p) return;
+  const preset=PRESETS[p.genre] || [];
+  if(!preset.length) return toast("이 장르에는 기본 프리셋이 없습니다.");
+  const existingNames=new Set(p.templateFields.map(f=>String(f.name).trim().toLowerCase()));
+  preset.forEach(([name,placeholder])=>{
+    if(!existingNames.has(name.toLowerCase())) p.templateFields.push({id:uid(),name,placeholder});
+  });
+  p.templateInitialized=true; p.updatedAt=now();
+  p.characters.forEach(c=>{ c.fields=c.fields||{}; p.templateFields.forEach(f=>{if(!(f.id in c.fields)) c.fields[f.id]="";}); });
+  markDirty(); templateManager(); toast("장르 프리셋이 반영되었습니다.");
+}
+
 function addField() {
   openModal("필드 추가",`<form onsubmit="saveField(event)"><label class="text-xs text-zinc-500">필드명</label><input name="name" required class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><label class="mt-4 block text-xs text-zinc-500">placeholder</label><input name="placeholder" class="mt-2 w-full rounded-xl border border-zinc-300 bg-transparent px-4 py-3 dark:border-zinc-700"><button class="mt-6 w-full rounded-xl bg-zinc-900 py-3 font-bold text-white dark:bg-white dark:text-zinc-900">추가</button></form>`);
 }
@@ -748,12 +973,26 @@ function closeModal(){document.getElementById("modal-root").innerHTML="";pending
 
 async function boot() {
   applyTheme();
+  initSound();
   state.user=sessionUser();
-  if(state.user) {
-    try {
-      await loadCloudData();
-      restoreLocalData();
-    } catch(e) { console.error(e); state.user=null; clearSession(); alert(e.message); }
+
+  // 첫 방문은 로그인 화면이 아니라 바로 게스트 작업실로 시작합니다.
+  if(!state.user){
+    enterGuest();
+    return;
+  }
+
+  if(state.user){
+    const hadLocal=restoreLocalData();
+    if(hadLocal){
+      render();
+      loadCloudData().then(()=>render()).catch(e=>console.warn("백그라운드 데이터 로드 실패",e));
+    }else{
+      setBusy(true,"데이터 불러오는 중...");
+      try{ await loadCloudData(); }
+      catch(e){ console.error(e); toast("데이터를 불러오지 못했습니다: "+e.message); }
+      finally{ setBusy(false); }
+    }
   }
   render();
 }
